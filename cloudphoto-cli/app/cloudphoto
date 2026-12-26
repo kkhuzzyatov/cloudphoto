@@ -1,0 +1,178 @@
+#!/Users/kkhuzzyatov/cl/cloudphoto-cli/app/.venv/bin/python
+"""Manage albums and photos in Yandex Object Storage."""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from typing import Any
+
+ENDPOINT = "https://storage.yandexcloud.net"
+REGION = "ru-central1"
+
+
+class CloudPhotoError(Exception):
+    pass
+
+
+def _is_missing(exc: Exception) -> bool:
+    response = getattr(exc, "response", {})
+    return response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound")
+
+
+def make_client() -> Any:
+    missing = [key for key in ("META_BUCKET", "PHOTOS_BUCKET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY") if not os.environ.get(key)]
+    if missing:
+        raise CloudPhotoError("missing required environment variables: " + ", ".join(missing))
+    try:
+        import boto3
+        from botocore.config import Config
+    except ImportError as exc:
+        raise CloudPhotoError(f"dependencies are not installed: {exc}") from None
+    return boto3.client("s3", endpoint_url=ENDPOINT, region_name=REGION,
+                        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+                        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+                        config=Config(signature_version="s3v4"))
+
+
+def new_id() -> str:
+    try:
+        from uuid6 import uuid7
+    except ImportError as exc:
+        raise CloudPhotoError(f"dependencies are not installed: {exc}") from None
+    return str(uuid7())
+
+
+def objects(s3: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        result.extend(page.get("Contents", []))
+    return result
+
+
+def read_text(s3: Any, bucket: str, key: str) -> str:
+    response = s3.get_object(Bucket=bucket, Key=key)
+    body = response["Body"]
+    data = body.read()
+    if hasattr(body, "close"):
+        body.close()
+    return data.decode("utf-8")
+
+
+def album_name(s3: Any, meta: str, album_id: str) -> str:
+    try:
+        return read_text(s3, meta, f"albums/{album_id}")
+    except Exception as exc:
+        if _is_missing(exc):
+            raise CloudPhotoError(f"album does not exist: {album_id}") from None
+        raise
+
+
+def photo_name(s3: Any, meta: str, album_id: str, photo_id: str) -> str:
+    try:
+        return read_text(s3, meta, f"photos/{album_id}/{photo_id}")
+    except Exception as exc:
+        if _is_missing(exc):
+            raise CloudPhotoError(f"photo does not exist: {photo_id}") from None
+        raise
+
+
+def delete_keys(s3: Any, bucket: str, keys: list[str]) -> None:
+    for start in range(0, len(keys), 1000):
+        batch = keys[start:start + 1000]
+        if batch:
+            response = s3.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True})
+            errors = response.get("Errors", [])
+            if errors:
+                raise CloudPhotoError("S3 could not delete one or more objects")
+
+
+def run(args: argparse.Namespace, s3: Any, meta: str, photos: str) -> None:
+    if args.command == "add-album":
+        s3.put_object(Bucket=meta, Key=f"albums/{new_id()}", Body=args.name.encode("utf-8"))
+    elif args.command == "list-albums":
+        for item in objects(s3, meta, "albums/"):
+            album_id = item["Key"][len("albums/"):]
+            if album_id:
+                print(f"{album_id}\t{read_text(s3, meta, item['Key'])}")
+    elif args.command == "add-photo":
+        album_name(s3, meta, args.album_id)
+        if not os.path.isfile(args.path):
+            raise CloudPhotoError(f"local file does not exist: {args.path}")
+        photo_id = new_id()
+        with open(args.path, "rb") as stream:
+            s3.put_object(Bucket=photos, Key=f"photos/{photo_id}", Body=stream)
+        try:
+            s3.put_object(Bucket=meta, Key=f"photos/{args.album_id}/{photo_id}", Body=args.name.encode("utf-8"))
+        except Exception:
+            try:
+                s3.delete_object(Bucket=photos, Key=f"photos/{photo_id}")
+            finally:
+                raise
+    elif args.command == "list-photos":
+        album_name(s3, meta, args.album_id)
+        prefix = f"photos/{args.album_id}/"
+        for item in objects(s3, meta, prefix):
+            photo_id = item["Key"][len(prefix):]
+            if photo_id:
+                name = read_text(s3, meta, item["Key"])
+                print(f"{photo_id}\t{name}\thttps://{photos}/photos/{photo_id}")
+    elif args.command == "delete-photo":
+        album_name(s3, meta, args.album_id)
+        photo_name(s3, meta, args.album_id, args.photo_id)
+        s3.delete_object(Bucket=photos, Key=f"photos/{args.photo_id}")
+        s3.delete_object(Bucket=meta, Key=f"photos/{args.album_id}/{args.photo_id}")
+    elif args.command == "delete-album":
+        album_name(s3, meta, args.album_id)
+        prefix = f"photos/{args.album_id}/"
+        photo_ids = [item["Key"][len(prefix):] for item in objects(s3, meta, prefix) if item["Key"] != prefix]
+        delete_keys(s3, photos, [f"photos/{photo_id}" for photo_id in photo_ids])
+        delete_keys(s3, meta, [f"photos/{args.album_id}/{photo_id}" for photo_id in photo_ids])
+        s3.delete_object(Bucket=meta, Key=f"albums/{args.album_id}")
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="cloudphoto", description="Manage Yandex Object Storage photo albums")
+    commands = p.add_mutually_exclusive_group(required=True)
+    commands.add_argument("--add-album", metavar="NAME", help="create an album")
+    commands.add_argument("--list-albums", action="store_true", help="list albums")
+    commands.add_argument("--add-photo", nargs=3, metavar=("ALBUM_ID", "NAME", "PATH"), help="upload a photo")
+    commands.add_argument("--list-photos", metavar="ALBUM_ID", help="list photos in an album")
+    commands.add_argument("--delete-photo", nargs=2, metavar=("ALBUM_ID", "PHOTO_ID"), help="delete a photo")
+    commands.add_argument("--delete-album", metavar="ALBUM_ID", help="delete an album and its photos")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = parser().parse_args(argv)
+        if args.add_album is not None:
+            command = argparse.Namespace(command="add-album", name=args.add_album)
+        elif args.list_albums:
+            command = argparse.Namespace(command="list-albums")
+        elif args.add_photo is not None:
+            album_id, name, path = args.add_photo
+            command = argparse.Namespace(command="add-photo", album_id=album_id, name=name, path=path)
+        elif args.list_photos is not None:
+            command = argparse.Namespace(command="list-photos", album_id=args.list_photos)
+        elif args.delete_photo is not None:
+            album_id, photo_id = args.delete_photo
+            command = argparse.Namespace(command="delete-photo", album_id=album_id, photo_id=photo_id)
+        else:
+            command = argparse.Namespace(command="delete-album", album_id=args.delete_album)
+        if command.command == "add-photo" and not os.path.isfile(command.path):
+            raise CloudPhotoError(f"local file does not exist: {command.path}")
+        s3 = make_client()
+        run(command, s3, os.environ["META_BUCKET"], os.environ["PHOTOS_BUCKET"])
+        return 0
+    except Exception as exc:
+        if not isinstance(exc, (CloudPhotoError, OSError, UnicodeError)) and exc.__class__.__module__.split(".")[0] not in ("botocore", "boto3"):
+            print(f"cloudphoto: {exc}", file=sys.stderr)
+            return 1
+        print(f"cloudphoto: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
